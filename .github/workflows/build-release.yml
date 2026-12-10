@@ -1,0 +1,121 @@
+name: Build, attest & publish Android release
+
+# Builds the Mopsino Android app on GitHub's runners from the tagged source and publishes
+# a signed APK here with a build-provenance attestation. Check a download with:
+#   gh attestation verify MopsinoAccountManager-X.Y.Z.apk --repo kildreyn/mopsino-android
+#
+# Trigger: a branch named build/vX.Y.Z (publish) or build-test/vX.Y.Z (dry run). The source
+# release workflow creates it together with the desktop build; the source must have the tag vX.Y.Z.
+
+on:
+  create:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  android:
+    if: github.event.ref_type == 'branch' && (startsWith(github.event.ref, 'build/v') || startsWith(github.event.ref, 'build-test/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Read version
+        id: meta
+        env:
+          REF: ${{ github.event.ref }}
+        run: |
+          version="${REF#build/v}"; version="${version#build-test/v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version in branch name: $REF"; exit 1; }
+          publish=false; [[ "$REF" == build/* ]] && publish=true
+          echo "version=$version" >> "$GITHUB_OUTPUT"; echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Version $version, publish=$publish"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          repository: kildreyn/mopsino-source
+          ref: v${{ steps.meta.outputs.version }}
+          token: ${{ secrets.RELEASES_TOKEN }}
+          path: source
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install and test
+        working-directory: source
+        run: |
+          npm version "${{ steps.meta.outputs.version }}" --no-git-tag-version --allow-same-version
+          npm ci
+          node --test tests/android-core.test.cjs
+
+      - name: Build signed APK
+        working-directory: source/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: mopsino
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          [ -n "$ANDROID_KEYSTORE_B64" ] || { echo "ANDROID_KEYSTORE_B64 is not set"; exit 1; }
+          export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/mopsino.jks"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_FILE"
+          ./gradlew --no-daemon assembleRelease testReleaseUnitTest
+          rm -f "$ANDROID_KEYSTORE_FILE"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/out/MopsinoAccountManager-$VERSION.apk"
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify --print-certs "$GITHUB_WORKSPACE/out/MopsinoAccountManager-$VERSION.apk" | grep -i "certificate SHA-256"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.apk
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          notes=$(awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' source/android/CHANGELOG.md 2>/dev/null)
+          [ -n "$notes" ] || notes="Built from the same source as Mopsino $VERSION for Windows and Linux."
+          sha=$(sha256sum "out/MopsinoAccountManager-$VERSION.apk" | cut -d' ' -f1)
+          {
+            echo "$notes"; echo
+            echo "## Install"; echo
+            echo "Download \`MopsinoAccountManager-$VERSION.apk\` on your phone or tablet and open it (allow installing from your browser once)."; echo
+            echo "## Verify your download"; echo
+            echo "| File | SHA-256 |"; echo "|---|---|"; echo "| MopsinoAccountManager-$VERSION.apk | \`$sha\` |"; echo
+            echo "Built by GitHub Actions from the tagged source, with a signed build-provenance attestation:"; echo
+            echo '```'; echo "gh attestation verify MopsinoAccountManager-$VERSION.apk --repo kildreyn/mopsino-android"; echo '```'
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Publish
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false
+          else
+            gh release create "$TAG" out/*.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "${TAG#v}" --notes-file release-notes.md
+          fi
+
+      - name: Remove trigger branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.ref }}
+        run: gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/$REF"
