@@ -4,8 +4,8 @@ name: Build, attest & publish Android release
 # a signed APK here with a build-provenance attestation. Check a download with:
 #   gh attestation verify MopsinoAccountManager-X.Y.Z.apk --repo kildreyn/mopsino-android
 #
-# Trigger: a branch named build/vX.Y.Z (publish) or build-test/vX.Y.Z (dry run). The source
-# release workflow creates it together with the desktop build; the source must have the tag vX.Y.Z.
+# Trigger: a branch named build/vX.Y.Z (publish) or build-test/vX.Y.Z (dry run). The source's
+# android-release.yml creates it; the source must have the tag android-vX.Y.Z (Android has its own version).
 
 on:
   create:
@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kildreyn/mopsino-source
-          ref: v${{ steps.meta.outputs.version }}
+          ref: android-v${{ steps.meta.outputs.version }}
           token: ${{ secrets.RELEASES_TOKEN }}
           path: source
 
@@ -56,7 +56,6 @@ jobs:
       - name: Install and test
         working-directory: source
         run: |
-          npm version "${{ steps.meta.outputs.version }}" --no-git-tag-version --allow-same-version
           npm ci
           node --test tests/android-core.test.cjs
 
@@ -68,6 +67,7 @@ jobs:
           ANDROID_KEY_ALIAS: mopsino
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          [ "$(tr -d '[:space:]' < version.txt)" = "$VERSION" ] || { echo "android/version.txt does not match $VERSION"; exit 1; }
           [ -n "$ANDROID_KEYSTORE_B64" ] || { echo "ANDROID_KEYSTORE_B64 is not set"; exit 1; }
           export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/mopsino.jks"
           echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_FILE"
@@ -87,7 +87,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           notes=$(awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' source/android/CHANGELOG.md 2>/dev/null)
-          [ -n "$notes" ] || notes="Built from the same source as Mopsino $VERSION for Windows and Linux."
+          [ -n "$notes" ] || notes="Mopsino for Android $VERSION."
           sha=$(sha256sum "out/MopsinoAccountManager-$VERSION.apk" | cut -d' ' -f1)
           {
             echo "$notes"; echo
